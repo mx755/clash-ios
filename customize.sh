@@ -1709,3 +1709,47 @@ if old not in s:
 s = s.replace(old, new, 1)
 p.write_text(s); print("geo seed v3 applied")
 PYEOF
+
+# --- Fix connection-state logic (2026-12-19): isConnected included
+# .connecting, so the profiles page showed 已连接 while home showed 连接中.
+# isConnected now means truly connected; the home switch uses isTunnelOn.
+python3 - <<'PYEOF'
+import pathlib, sys
+def patch(path, old, new):
+    p = pathlib.Path(path); s = p.read_text()
+    if old not in s:
+        print(f"ERROR: anchor not found in {path}"); sys.exit(1)
+    p.write_text(s.replace(old, new, 1)); print(f"state-patched {path}")
+
+patch("Swihomo/App/AppModel.swift",
+"    var isConnected: Bool { tunnelStatus == .connected || tunnelStatus == .connecting }",
+"""    /// Truly connected. Connecting/reasserting are NOT connected; every
+    /// page must agree with the home status title.
+    var isConnected: Bool { tunnelStatus == .connected }
+
+    /// Switch position: on while connected or on its way there.
+    var isTunnelOn: Bool {
+        tunnelStatus == .connected || tunnelStatus == .connecting || tunnelStatus == .reasserting
+    }""")
+
+patch("Swihomo/App/Views/HomeView.swift",
+"            get: { model.isConnected },",
+"            get: { model.isTunnelOn },")
+
+patch("Swihomo/App/Views/ProfilesView.swift",
+"""                Button(LocalizedStringKey(isActive && model.isConnected ? "status.connected" : "common.connect")) {
+                    Task { await model.connect(profile: profile) }
+                }
+                .liquidGlassButton(prominent: !isActive || !model.isConnected)
+                .disabled(isActive && model.isConnected)""",
+"""                Button(LocalizedStringKey(
+                    isActive && model.isConnected ? "status.connected"
+                        : isActive && model.isTunnelOn ? "status.connecting"
+                        : "common.connect"
+                )) {
+                    Task { await model.connect(profile: profile) }
+                }
+                .liquidGlassButton(prominent: !isActive || !model.isTunnelOn)
+                .disabled(isActive && model.isTunnelOn)""")
+print("connection state logic fixed")
+PYEOF
