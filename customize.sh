@@ -1784,3 +1784,224 @@ inject = '''        // ClashCustom: rewrite GitHub raw provider URLs to the jsDe
 s = s.replace(anchor, inject + anchor, 1)
 p.write_text(s); print("github raw rewrite applied")
 PYEOF
+
+# --- App Group architecture (2026-12-19, cert supports App Groups):
+# shared container group.com.yaku.clash; extension home + logs live there so
+# main app can pre-download providers and read extension logs when offline.
+cat > Swihomo/Swihomo-iOS.entitlements <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>packet-tunnel-provider</string>
+	</array>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.yaku.clash</string>
+	</array>
+</dict>
+</plist>
+EOF
+cat > PacketTunnel/PacketTunnel-iOS.entitlements <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>packet-tunnel-provider</string>
+	</array>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.yaku.clash</string>
+	</array>
+</dict>
+</plist>
+EOF
+
+python3 - <<'PYEOF'
+import pathlib, sys
+def patch(path, old, new):
+    p = pathlib.Path(path); s = p.read_text()
+    if old not in s:
+        print(f"ERROR: anchor not found in {path}"); sys.exit(1)
+    p.write_text(s.replace(old, new, 1)); print(f"appgroup-patched {path}")
+
+# Extension home directory -> App Group shared container
+patch("PacketTunnel/MihomoCore.swift",
+"""    static func homeDirectory() throws -> URL {
+        guard let applicationSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {
+            throw ClientError.storageUnavailable
+        }
+        let directory = applicationSupport.appendingPathComponent("MihomoCore", isDirectory: true)""",
+"""    static func homeDirectory() throws -> URL {
+        // ClashCustom: shared App Group container so the main app can
+        // pre-download providers into the core home before connecting.
+        let base = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: "group.com.yaku.clash"
+        ) ?? FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first
+        guard let base else {
+            throw ClientError.storageUnavailable
+        }
+        let directory = base.appendingPathComponent("MihomoCore", isDirectory: true)""")
+
+# Log store -> App Group so extension logs are readable while disconnected
+patch("Swihomo/Shared/PersistentLogStore.swift",
+"""        guard let applicationSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {""",
+"""        guard let applicationSupport = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: "group.com.yaku.clash"
+        ) ?? FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first else {""")
+
+# Main app: pre-download providers into shared core home before connecting
+patch("Swihomo/App/AppModel.swift",
+"""            let configuration = try MihomoConfigurationBuilder.makeRuntimeConfiguration(
+                profileContents: profileContents
+            )""",
+"""            // ClashCustom: materialize providers in the main app (mirror
+            // URLs, shared container) so tunnel start downloads nothing.
+            await ProviderPrefetcher.prefetch(profileContents: profileContents) { [self] message in
+                record(.info, module: "Providers", message)
+            }
+            let configuration = try MihomoConfigurationBuilder.makeRuntimeConfiguration(
+                profileContents: profileContents
+            )""")
+
+# Append prefetcher implementation
+p = pathlib.Path("Swihomo/App/AppModel.swift"); s = p.read_text()
+s += '''
+
+/// ClashCustom: downloads rule/proxy providers into the shared App Group
+/// core home at the exact relative `path:` the core expects, so mihomo
+/// finds a fresh cache file at startup and downloads nothing itself.
+enum ProviderPrefetcher {
+    struct Provider { let name: String; let url: String; let path: String }
+
+    static func parse(_ contents: String) -> [Provider] {
+        var providers: [Provider] = []
+        var section: String?
+        var name: String?
+        var url: String?
+        var path: String?
+        func flush() {
+            if let name, let url, let path {
+                providers.append(Provider(name: name, url: url, path: path))
+            }
+            url = nil; path = nil
+        }
+        for rawLine in contents.components(separatedBy: "\\n") {
+            let line = rawLine.replacingOccurrences(of: "\\t", with: "  ")
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let indent = line.prefix(while: { $0 == " " }).count
+            if indent == 0 {
+                flush(); name = nil
+                section = (trimmed == "rule-providers:" || trimmed == "proxy-providers:") ? trimmed : nil
+                continue
+            }
+            guard section != nil else { continue }
+            if indent == 2, trimmed.hasSuffix(":") {
+                flush()
+                name = String(trimmed.dropLast()).trimmingCharacters(in: CharacterSet(charactersIn: "\\"' "))
+                continue
+            }
+            if indent >= 4 {
+                if trimmed.hasPrefix("url:") {
+                    url = value(of: trimmed)
+                } else if trimmed.hasPrefix("path:") {
+                    path = value(of: trimmed)
+                }
+            }
+        }
+        flush()
+        return providers
+    }
+
+    private static func value(of line: String) -> String {
+        var v = String(line.drop(while: { $0 != ":" }).dropFirst())
+            .trimmingCharacters(in: .whitespaces)
+        if let hash = v.range(of: " #") { v = String(v[..<hash.lowerBound]) }
+        return v.trimmingCharacters(in: CharacterSet(charactersIn: "\\"' "))
+    }
+
+    static func mirrored(_ url: String) -> String {
+        let pattern = #"https://raw\\.githubusercontent\\.com/([^/\\s\\"']+)/([^/\\s\\"']+)/([^/\\s\\"']+)/"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return url }
+        return regex.stringByReplacingMatches(
+            in: url, range: NSRange(url.startIndex..., in: url),
+            withTemplate: "https://fastly.jsdelivr.net/gh/$1/$2@$3/")
+    }
+
+    static func prefetch(profileContents: String, log: @escaping (String) -> Void) async {
+        let providers = parse(profileContents)
+        guard !providers.isEmpty,
+              let group = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: "group.com.yaku.clash") else {
+            if !providers.isEmpty { log("App Group container unavailable; providers not prefetched.") }
+            return
+        }
+        let home = group.appendingPathComponent("MihomoCore", isDirectory: true)
+        log("Prefetching \\(providers.count) provider(s) before connecting.")
+        await withTaskGroup(of: Void.self) { tasks in
+            for provider in providers {
+                tasks.addTask {
+                    let relative = provider.path
+                        .replacingOccurrences(of: "../", with: "")
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    let destination = home.appendingPathComponent(relative)
+                    if let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path),
+                       let size = attrs[.size] as? NSNumber, size.intValue > 0,
+                       let modified = attrs[.modificationDate] as? Date,
+                       Date.now.timeIntervalSince(modified) < 3600 {
+                        return // fresh cache, core will not download
+                    }
+                    guard let url = URL(string: mirrored(provider.url)) else { return }
+                    var request = URLRequest(url: url)
+                    request.timeoutInterval = 20
+                    request.setValue("Clash/0.1", forHTTPHeaderField: "User-Agent")
+                    guard let (data, response) = try? await URLSession.shared.data(for: request),
+                          let http = response as? HTTPURLResponse,
+                          (200..<300).contains(http.statusCode), !data.isEmpty else {
+                        log("Provider \\(provider.name) prefetch failed; core will retry.")
+                        return
+                    }
+                    try? FileManager.default.createDirectory(
+                        at: destination.deletingLastPathComponent(),
+                        withIntermediateDirectories: true)
+                    try? data.write(to: destination, options: .atomic)
+                    log("Provider \\(provider.name) ready (\\(data.count) bytes).")
+                }
+            }
+        }
+    }
+}
+'''
+p.write_text(s); print("provider prefetcher appended")
+PYEOF
+
+# --- Fix mirror-build compile error: var shadowing of profileYAML.
+python3 - <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path("PacketTunnel/PacketTunnelProvider.swift"); s = p.read_text()
+for old, new in [
+    ("        let profileYAML: Data\n", "        var profileYAML: Data\n"),
+    ("        var profileYAML = profileYAML\n", ""),
+]:
+    if old not in s:
+        print(f"ERROR: shadow fix anchor missing: {old!r}"); sys.exit(1)
+    s = s.replace(old, new, 1)
+p.write_text(s); print("shadow fix applied")
+PYEOF
