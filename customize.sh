@@ -1532,3 +1532,33 @@ patch("PacketTunnel/PacketTunnelProvider.swift",
         }""")
 print("Compression transport patch applied.")
 PYEOF
+
+# --- Branding: author 牙酷1994, version 0.1 beta ---
+python3 - <<'PYEOF'
+import pathlib, sys
+def patch(path, old, new):
+    p = pathlib.Path(path); s = p.read_text()
+    if old not in s:
+        print(f"ERROR: anchor not found in {path}"); sys.exit(1)
+    p.write_text(s.replace(old, new, 1)); print(f"brand-patched {path}")
+
+patch("Config/Version.xcconfig", "MARKETING_VERSION = 1.0.1", "MARKETING_VERSION = 0.1")
+patch("Swihomo/App/Views/AboutView.swift",
+'''                    Text("Swihomo")
+                        .font(.title.bold())''',
+'''                    Text("Clash")
+                        .font(.title.bold())
+                    Text(verbatim: "0.1 beta · 牙酷1994")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)''')
+patch("Swihomo/App/Views/AboutView.swift",
+'''                AboutDetailRow(title: "about.version", value: appVersion)''',
+'''                AboutDetailRow(title: "about.version", value: "0.1 beta")
+                AboutDetailRow(title: "about.author", value: "牙酷1994")''')
+for path, line in [("Swihomo/zh-Hans.lproj/Localizable.strings", '"about.author" = "作者";'),
+                   ("Swihomo/en.lproj/Localizable.strings", '"about.author" = "Author";')]:
+    p = pathlib.Path(path); s = p.read_text()
+    if "about.author" not in s:
+        p.write_text(s.rstrip() + "\n" + line + "\n"); print(f"strings appended {path}")
+print("Branding patch applied.")
+PYEOF
