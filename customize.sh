@@ -1562,3 +1562,80 @@ for path, line in [("Swihomo/zh-Hans.lproj/Localizable.strings", '"about.author"
         p.write_text(s.rstrip() + "\n" + line + "\n"); print(f"strings appended {path}")
 print("Branding patch applied.")
 PYEOF
+
+# --- Bundle GeoSite/GeoIP data into the tunnel extension so first connect
+# does not depend on downloading from GitHub (unreachable for many users).
+curl -fsSL -o PacketTunnel/GeoSite.dat https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat
+curl -fsSL -o PacketTunnel/geoip.metadb https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb
+for f in PacketTunnel/GeoSite.dat PacketTunnel/geoip.metadb; do
+  size=$(stat -f%z "$f" 2>/dev/null || stat -c%s "$f")
+  [ "$size" -gt 1000000 ] || { echo "ERROR: $f too small ($size)"; exit 1; }
+  echo "bundled $f ($size bytes)"
+done
+python3 - <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path("Swihomo.xcodeproj/project.pbxproj"); s = p.read_text()
+def rep(old, new):
+    global s
+    if old not in s:
+        print("ERROR: pbxproj anchor missing:", old[:60]); sys.exit(1)
+    s = s.replace(old, new, 1)
+
+# File references
+rep('\t\t200000000000000000000019 /* PacketTunnel.appex */',
+    '\t\t2000000000000000000000A1 /* GeoSite.dat */ = {isa = PBXFileReference; lastKnownFileType = file; path = GeoSite.dat; sourceTree = "<group>"; };\n'
+    '\t\t2000000000000000000000A2 /* geoip.metadb */ = {isa = PBXFileReference; lastKnownFileType = file; path = geoip.metadb; sourceTree = "<group>"; };\n'
+    '\t\t200000000000000000000019 /* PacketTunnel.appex */')
+# Build files
+rep('\t\t100000000000000000000016 /* PacketTunnelProvider.swift in Sources */',
+    '\t\t1000000000000000000000A1 /* GeoSite.dat in Resources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A1 /* GeoSite.dat */; };\n'
+    '\t\t1000000000000000000000A2 /* geoip.metadb in Resources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A2 /* geoip.metadb */; };\n'
+    '\t\t100000000000000000000016 /* PacketTunnelProvider.swift in Sources */')
+# Group children
+rep('\t\t\t\t200000000000000000000012 /* PacketTunnelProvider.swift */,\n',
+    '\t\t\t\t200000000000000000000012 /* PacketTunnelProvider.swift */,\n'
+    '\t\t\t\t2000000000000000000000A1 /* GeoSite.dat */,\n'
+    '\t\t\t\t2000000000000000000000A2 /* geoip.metadb */,\n')
+# Resources phase for PacketTunnel target
+rep('''			buildPhases = (
+				300000000000000000000007 /* Build mihomo */,
+				300000000000000000000005 /* Sources */,
+				300000000000000000000003 /* Frameworks */,
+			);''',
+'''			buildPhases = (
+				300000000000000000000007 /* Build mihomo */,
+				300000000000000000000005 /* Sources */,
+				300000000000000000000003 /* Frameworks */,
+				3000000000000000000000A1 /* Resources */,
+			);''')
+rep('/* End PBXResourcesBuildPhase section */',
+'''		3000000000000000000000A1 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1000000000000000000000A1 /* GeoSite.dat in Resources */,
+				1000000000000000000000A2 /* geoip.metadb in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */''')
+p.write_text(s); print("pbxproj geo resources added")
+
+# Seed from bundle before downloading
+p2 = pathlib.Path("PacketTunnel/MihomoCore.swift"); s2 = p2.read_text()
+anchor = """    private static func prewarm(_ resource: Resource, in directory: URL) async {
+        let fileURL = directory.appendingPathComponent(resource.fileName)"""
+if anchor not in s2:
+    print("ERROR: prewarm anchor missing"); sys.exit(1)
+s2 = s2.replace(anchor, anchor + """
+        // Seed from the bundled copy first: first connect must not depend on
+        // reaching GitHub. A stale bundled file is still refreshed below.
+        let bundledName = (resource.fileName as NSString).deletingPathExtension
+        let bundledExt = (resource.fileName as NSString).pathExtension
+        if !FileManager.default.fileExists(atPath: fileURL.path),
+           let bundled = Bundle.main.url(forResource: bundledName, withExtension: bundledExt) {
+            try? FileManager.default.copyItem(at: bundled, to: fileURL)
+            CoreLogStore.append(level: .info, message: "Seeded \\(resource.fileName) from bundled copy.")
+        }""", 1)
+p2.write_text(s2); print("geo seed patch applied")
+PYEOF
