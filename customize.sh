@@ -1639,3 +1639,25 @@ s2 = s2.replace(anchor, anchor + """
         }""", 1)
 p2.write_text(s2); print("geo seed patch applied")
 PYEOF
+
+# --- Geo seed hardening (2026-12-19): a partial/empty GeoSite.dat left by a
+# failed core download made fileExists true, so seeding was skipped and the
+# core kept trying to download. Seed whenever the local copy is missing or
+# implausibly small, replacing it.
+python3 - <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path("PacketTunnel/MihomoCore.swift"); s = p.read_text()
+old = """        if !FileManager.default.fileExists(atPath: fileURL.path),
+           let bundled = Bundle.main.url(forResource: bundledName, withExtension: bundledExt) {
+            try? FileManager.default.copyItem(at: bundled, to: fileURL)"""
+new = """        let localSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber
+        if (localSize?.intValue ?? 0) < 1_000_000,
+           let bundled = Bundle.main.url(forResource: bundledName, withExtension: bundledExt) {
+            try? FileManager.default.removeItem(at: fileURL)
+            try? FileManager.default.copyItem(at: bundled, to: fileURL)
+            try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: fileURL.path)"""
+if old not in s:
+    print("ERROR: seed hardening anchor missing"); sys.exit(1)
+s = s.replace(old, new, 1)
+p.write_text(s); print("geo seed hardening applied")
+PYEOF
