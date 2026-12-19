@@ -1681,3 +1681,31 @@ if old not in s:
 s = s.replace(old, new, 1)
 p.write_text(s); print("geo seed v2 applied")
 PYEOF
+
+# --- Geo seed v3 (2026-12-19): requirements detection only sees "- GEOSITE,"
+# rules; configs referencing geosite via dns fake-ip-filter/nameserver-policy
+# (geosite:cn) still make the core download GeoSite.dat, but prewarm was
+# skipped. Always seed both databases; seeding is a local copy, no network.
+python3 - <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path("PacketTunnel/MihomoCore.swift"); s = p.read_text()
+old = """        var resources = [Resource]()
+        if requirements.requiresGeoIP {
+            resources.append(requirements.usesGeoIPDat ? .geoIP : .geoIPMMDB)
+        }
+        if requirements.requiresGeoSite {
+            resources.append(.geoSite)
+        }"""
+new = """        // ClashCustom: always seed both databases from the bundle. The
+        // requirements scan misses geosite:/geoip: references in dns
+        // fake-ip-filter and nameserver-policy, which still make the core
+        // download at startup.
+        var resources: [Resource] = [.geoSite, .geoIPMMDB]
+        if requirements.usesGeoIPDat {
+            resources.append(.geoIP)
+        }"""
+if old not in s:
+    print("ERROR: seed v3 anchor missing"); sys.exit(1)
+s = s.replace(old, new, 1)
+p.write_text(s); print("geo seed v3 applied")
+PYEOF
