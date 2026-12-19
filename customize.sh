@@ -1661,3 +1661,23 @@ if old not in s:
 s = s.replace(old, new, 1)
 p.write_text(s); print("geo seed hardening applied")
 PYEOF
+
+# --- Geo seed hardening v2 (2026-12-19): a partial download can exceed 1 MB
+# yet still be incomplete (full GeoSite.dat is 4.36 MB). Seed whenever the
+# local copy is smaller than the bundled complete copy.
+python3 - <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path("PacketTunnel/MihomoCore.swift"); s = p.read_text()
+old = """        let localSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber
+        if (localSize?.intValue ?? 0) < 1_000_000,
+           let bundled = Bundle.main.url(forResource: bundledName, withExtension: bundledExt) {"""
+new = """        let localSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber
+        let bundledURL = Bundle.main.url(forResource: bundledName, withExtension: bundledExt)
+        let bundledSize = bundledURL.flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.size] as? NSNumber }
+        if (localSize?.intValue ?? 0) < (bundledSize?.intValue ?? 1_000_000),
+           let bundled = bundledURL {"""
+if old not in s:
+    print("ERROR: seed v2 anchor missing"); sys.exit(1)
+s = s.replace(old, new, 1)
+p.write_text(s); print("geo seed v2 applied")
+PYEOF
