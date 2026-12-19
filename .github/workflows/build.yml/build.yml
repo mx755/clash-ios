@@ -1,0 +1,141 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['main']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-unsigned-ipa
+  cancel-in-progress: true
+
+env:
+  # Pinned upstream Swihomo commit (ruattd/swihomo)
+  SWIHOMO_COMMIT: 779efc0d2b1fe45273e4f79de7d0b3e93c80706f
+
+jobs:
+  build:
+    name: Build unsigned iOS IPA
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v7
+
+      - name: Clone upstream Swihomo at pinned commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone https://github.com/ruattd/swihomo.git upstream
+          git -C upstream checkout --detach "$SWIHOMO_COMMIT"
+
+      - name: Apply customization
+        shell: bash
+        run: bash customize.sh upstream
+
+      - name: Record Xcode version
+        id: xcode_version
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode_version="$(xcodebuild -version | tr -cs '[:alnum:]._-' '-')"
+          printf 'version=%s\n' "$xcode_version" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare mihomo submodule
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream && bash scripts/init-submodules.sh
+
+      - name: Calculate MihomoCore cache key
+        id: mihomo_cache_key
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit="$(git -C upstream/Vendor/mihomo rev-parse HEAD)"
+          printf 'key=mihomo-core-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode_version.outputs.version }}-%s\n' "$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Restore MihomoCore cache
+        id: mihomo_core_cache
+        uses: actions/cache/restore@v6
+        with:
+          key: ${{ steps.mihomo_cache_key.outputs.key }}
+          path: |
+            upstream/Vendor/MihomoCore.xcframework
+            upstream/Swihomo/Shared/MihomoCoreVersion.swift
+
+      - name: Set up Go
+        if: steps.mihomo_core_cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.8'
+
+      - name: Build MihomoCore
+        if: steps.mihomo_core_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          bash scripts/set-mihomo-version.sh
+          bash scripts/build-mihomo.sh
+          bash scripts/export-mihomo-version.sh
+
+      - name: Save MihomoCore cache
+        if: steps.mihomo_core_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.mihomo_cache_key.outputs.key }}
+          path: |
+            upstream/Vendor/MihomoCore.xcframework
+            upstream/Swihomo/Shared/MihomoCoreVersion.swift
+
+      - name: Build iOS app (unsigned) and package IPA
+        shell: bash
+        env:
+          SWIHOMO_SKIP_MIHOMO_BUILD: 'true'
+        run: |
+          set -euo pipefail
+          derived_data="$RUNNER_TEMP/Clash-iOS-DerivedData"
+          rm -rf "$derived_data" dist Payload
+          mkdir -p dist Payload
+
+          xcodebuild build \
+            -project upstream/Swihomo.xcodeproj \
+            -scheme Swihomo \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$derived_data" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=''
+
+          app_path="$(find "$derived_data/Build/Products" -type d -name 'Swihomo.app' -prune | head -1)"
+          [[ -n "$app_path" ]] || { echo "Swihomo.app not found"; exit 1; }
+          echo "App: $app_path"
+          ls "$app_path/PlugIns"
+
+          cp -R "$app_path" Payload/
+          /usr/bin/zip -qry dist/Clash-unsigned.ipa Payload
+          ls -lh dist/Clash-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Clash-unsigned-ipa
+          path: dist/Clash-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish IPA to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view unsigned-latest >/dev/null 2>&1 || \
+            gh release create unsigned-latest --title "Clash unsigned IPA" \
+              --notes "Unsigned IPA. Sign with a certificate that supports the Network Extension packet-tunnel-provider entitlement (app + extension), then install."
+          gh release upload unsigned-latest dist/Clash-unsigned.ipa --clobber
