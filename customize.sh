@@ -1753,3 +1753,34 @@ patch("Swihomo/App/Views/ProfilesView.swift",
                 .disabled(isActive && model.isTunnelOn)""")
 print("connection state logic fixed")
 PYEOF
+
+# --- Rewrite GitHub raw URLs to jsDelivr mirror (2026-12-19): after geo
+# seeding, startup still timed out (~13s per attempt, NEVPN code 12) most
+# likely downloading rule/proxy providers from raw.githubusercontent.com,
+# unreachable directly. jsDelivr serves the same files.
+python3 - <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path("PacketTunnel/PacketTunnelProvider.swift"); s = p.read_text()
+anchor = "        let dnsEnabled = (configuration.providerConfiguration?[\"dnsEnabled\"] as? NSNumber)?.boolValue ?? true"
+if anchor not in s:
+    print("ERROR: rewrite anchor missing"); sys.exit(1)
+inject = '''        // ClashCustom: rewrite GitHub raw provider URLs to the jsDelivr
+        // mirror so rule/proxy provider downloads work without a tunnel.
+        var profileYAML = profileYAML
+        if var text = String(data: profileYAML, encoding: .utf8),
+           text.contains("raw.githubusercontent.com") {
+            let pattern = #"https://raw\\.githubusercontent\\.com/([^/\\s\\"']+)/([^/\\s\\"']+)/([^/\\s\\"']+)/"#
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                text = regex.stringByReplacingMatches(
+                    in: text,
+                    range: NSRange(text.startIndex..., in: text),
+                    withTemplate: "https://fastly.jsdelivr.net/gh/$1/$2@$3/"
+                )
+                profileYAML = Data(text.utf8)
+                CoreLogStore.append(level: .info, message: "Rewrote GitHub raw URLs to jsDelivr mirror.")
+            }
+        }
+'''
+s = s.replace(anchor, inject + anchor, 1)
+p.write_text(s); print("github raw rewrite applied")
+PYEOF
