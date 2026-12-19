@@ -1198,7 +1198,7 @@ patch("Swihomo/Shared/MihomoConfiguration.swift", [
         tcp-concurrent: true
         keep-alive-interval: 30
         keep-alive-idle: 30
-        find-process-mode: \\(findProcessMode)
+        find-process-mode: "\(findProcessMode)"
         geodata-loader: memconservative
         geo-auto-update: false
         external-controller: 127.0.0.1:\\(controllerPort)
