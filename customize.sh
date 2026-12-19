@@ -29,6 +29,20 @@ cat > Swihomo/Swihomo-iOS.entitlements <<'EOF'
 </plist>
 EOF
 
+# Fix launch crash without iCloud entitlement: CKContainer(identifier:) throws
+# an ObjC exception at ProfileSyncEngine init when the app has no iCloud
+# container entitlement. Make it computed so it is only created if iCloud
+# sync actually runs (off by default).
+perl -pi -e 's/private let container = CKContainer\(identifier: "iCloud\.com\.swihomo\.client"\)/private var container: CKContainer { CKContainer(identifier: "iCloud.com.swihomo.client") }/' \
+  Swihomo/Services/ProfileSyncEngine.swift
+grep -q 'private var container: CKContainer' Swihomo/Services/ProfileSyncEngine.swift || { echo "ERROR: CloudKit patch did not apply"; exit 1; }
+
+# Derive tunnel extension ID from the app's own bundle ID so re-signing tools
+# that change the bundle ID do not break the tunnel lookup.
+perl -pi -e 's/static let providerBundleIdentifier = "com\.yaku\.clash\.PacketTunnel"/static var providerBundleIdentifier: String { (Bundle.main.bundleIdentifier ?? "com.yaku.clash") + ".PacketTunnel" }/' \
+  Swihomo/Services/TunnelController.swift
+grep -q 'static var providerBundleIdentifier' Swihomo/Services/TunnelController.swift || { echo "ERROR: provider ID patch did not apply"; exit 1; }
+
 echo "Customization applied:"
 grep -h "PRODUCT_BUNDLE_IDENTIFIER" Swihomo.xcodeproj/project.pbxproj | sort -u
 grep -h "providerBundleIdentifier" Swihomo/Services/TunnelController.swift
