@@ -1150,6 +1150,344 @@ print("All UI patches applied.")
 
 PYEOF
 
+# Performance / battery / memory optimization patches.
+python3 <<'PYEOF'
+import pathlib, sys
+
+def patch(path, pairs):
+    p = pathlib.Path(path)
+    s = p.read_text()
+    for old, new in pairs:
+        if old not in s:
+            print(f"ERROR: anchor not found in {path}:\n{old[:200]}")
+            sys.exit(1)
+        s = s.replace(old, new, 1)
+    p.write_text(s)
+    print(f"perf-patched {path}")
+
+# --- Kernel defaults injected via standard overrides (apply to every profile)
+patch("Swihomo/Shared/MihomoConfiguration.swift", [
+    ("""        let controllerPort = overrides.externalControllerEnabled ? overrides.controllerPort : 0
+        return \"\"\"
+        mode: \\(overrides.mode.rawValue)
+        log-level: \\(overrides.logLevel.rawValue)
+        mixed-port: \\(overrides.mixedPort)
+        allow-lan: \\(overrides.allowLAN)
+        ipv6: \\(overrides.ipv6Enabled)
+        external-controller: 127.0.0.1:\\(controllerPort)
+        secret: \\(secret)
+        dns:
+          enable: \\(overrides.dnsEnabled)
+        \"\"\"
+""",
+     """        let controllerPort = overrides.externalControllerEnabled ? overrides.controllerPort : 0
+        // ClashCustom performance defaults. iOS network extensions cannot see
+        // originating processes, so process matching is pure CPU waste there.
+        #if os(iOS)
+        let findProcessMode = "off"
+        #else
+        let findProcessMode = "strict"
+        #endif
+        return \"\"\"
+        mode: \\(overrides.mode.rawValue)
+        log-level: \\(overrides.logLevel.rawValue)
+        mixed-port: \\(overrides.mixedPort)
+        allow-lan: \\(overrides.allowLAN)
+        ipv6: \\(overrides.ipv6Enabled)
+        unified-delay: true
+        tcp-concurrent: true
+        keep-alive-interval: 30
+        keep-alive-idle: 30
+        find-process-mode: \\(findProcessMode)
+        geodata-loader: memconservative
+        geo-auto-update: false
+        external-controller: 127.0.0.1:\\(controllerPort)
+        secret: \\(secret)
+        profile:
+          store-selected: true
+          store-fake-ip: true
+        dns:
+          enable: \\(overrides.dnsEnabled)
+        \"\"\"
+"""),
+])
+
+# --- Quieter log defaults for fresh installs
+patch("Swihomo/Shared/Models.swift", [
+    ("        logLevel: MihomoLogLevel = .info,", "        logLevel: MihomoLogLevel = .warning,"),
+    ("        logLevel = try container.decodeIfPresent(MihomoLogLevel.self, forKey: .logLevel) ?? .info",
+     "        logLevel = try container.decodeIfPresent(MihomoLogLevel.self, forKey: .logLevel) ?? .warning"),
+    ("            logLevel: .info,", "            logLevel: .warning,"),
+])
+
+patch("Swihomo/Shared/SettingsStore.swift", [
+    ("    var automaticallyReclaimsMemory: Bool = false", "    var automaticallyReclaimsMemory: Bool = true"),
+    ("        automaticallyReclaimsMemory = try container.decodeIfPresent(Bool.self, forKey: .automaticallyReclaimsMemory) ?? false",
+     "        automaticallyReclaimsMemory = try container.decodeIfPresent(Bool.self, forKey: .automaticallyReclaimsMemory) ?? true"),
+    ("    var autoCollapseProxyGroups: Bool = false", "    var autoCollapseProxyGroups: Bool = true"),
+    ("        autoCollapseProxyGroups = try container.decodeIfPresent(Bool.self, forKey: .autoCollapseProxyGroups) ?? false",
+     "        autoCollapseProxyGroups = try container.decodeIfPresent(Bool.self, forKey: .autoCollapseProxyGroups) ?? true"),
+    ("    var appLogLevel: LogLevel = .info", "    var appLogLevel: LogLevel = .warning"),
+    ("        appLogLevel = try container.decodeIfPresent(LogLevel.self, forKey: .appLogLevel) ?? .info",
+     "        appLogLevel = try container.decodeIfPresent(LogLevel.self, forKey: .appLogLevel) ?? .warning"),
+])
+
+# --- AppModel: log polling only while Logs page visible, publish guards,
+#     connection cap, and profile performance defaults in the composer.
+patch("Swihomo/App/AppModel.swift", [
+    ("""    private var isConnectionMonitoringEnabled = true
+""",
+     """    private var isConnectionMonitoringEnabled = true
+    /// Core logs are only polled while the Logs page is on screen; polling in
+    /// the background wakes the extension every few seconds for nothing.
+    private var isLogMonitoringEnabled = false
+"""),
+    ("""    private func startCoreLogPolling() {
+        guard !screenshotDemoMode else { return }
+        coreLogPollingTask?.cancel()
+        coreLogPollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                await self?.reloadCoreLogs(showErrors: false)
+            }
+        }
+    }
+""",
+     """    func setLogMonitoringEnabled(_ isEnabled: Bool) {
+        isLogMonitoringEnabled = isEnabled
+        if isEnabled, tunnelStatus == .connected {
+            startCoreLogPolling()
+            Task { await reloadCoreLogs(showErrors: false) }
+        } else if !isEnabled {
+            coreLogPollingTask?.cancel()
+            coreLogPollingTask = nil
+        }
+    }
+
+    private func startCoreLogPolling() {
+        guard !screenshotDemoMode, isLogMonitoringEnabled else { return }
+        coreLogPollingTask?.cancel()
+        coreLogPollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled else { return }
+                await self?.reloadCoreLogs(showErrors: false)
+            }
+        }
+    }
+"""),
+    ("""            recordOriginalProxyOrder(groups)
+            proxyGroups = groups
+""",
+     """            recordOriginalProxyOrder(groups)
+            // Skip the publish when nothing changed: the Proxies page polls
+            // periodically and every publish re-renders the whole grid.
+            if groups != proxyGroups {
+                proxyGroups = groups
+            }
+"""),
+    ("""        connectionTransferSamples = latestSamples
+        // Skip the publish when nothing moved""",
+     """        connectionTransferSamples = latestSamples
+        // Cap the rendered list: hundreds of Form sections are the main
+        // scroll-jank source on the connections page. Heaviest first.
+        let cappedActivities = activities.count > 300
+            ? Array(activities.sorted { $0.connection.upload + $0.connection.download > $1.connection.upload + $1.connection.download }.prefix(300))
+            : activities
+        // Skip the publish when nothing moved"""),
+    ("""        guard activities != connectionActivities else { return }
+        connectionActivities = activities
+""",
+     """        guard cappedActivities != connectionActivities else { return }
+        connectionActivities = cappedActivities
+"""),
+    ("""        var warnings: [String] = []
+        if replacingGeoDatabasesWithRulesets {
+            warnings = GeoDatabaseRulesetReplacer.apply(to: &profile)
+        }
+        return (try dump(object: profile), warnings)
+""",
+     """        var warnings: [String] = []
+        if replacingGeoDatabasesWithRulesets {
+            warnings = GeoDatabaseRulesetReplacer.apply(to: &profile)
+        }
+        applyPerformanceDefaults(to: &profile)
+        return (try dump(object: profile), warnings)
+"""),
+    ("""    private static func merge(contents: String, into base: inout [String: Any], description: String) throws {
+""",
+     """    /// ClashCustom: fill in performance defaults only where the profile (or
+    /// the user's overrides) did not specify a value, and floor the periodic
+    /// background work (health checks, provider refreshes) so a subscription
+    /// cannot make the tunnel wake up every few seconds.
+    private static func applyPerformanceDefaults(to profile: inout [String: Any]) {
+        if profile["dns"] == nil {
+            profile["dns"] = [
+                "enable": true,
+                "enhanced-mode": "fake-ip",
+                "fake-ip-range": "198.18.0.1/16",
+                "respect-rules": true,
+                "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+                "nameserver": ["223.5.5.5", "119.29.29.29"],
+                "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"]
+            ]
+        }
+
+        if let groups = profile["proxy-groups"] as? [Any] {
+            profile["proxy-groups"] = groups.map { item -> Any in
+                guard var group = item as? [String: Any],
+                      let type = group["type"] as? String,
+                      ["url-test", "fallback", "load-balance"].contains(type) else {
+                    return item
+                }
+                if group["lazy"] == nil {
+                    group["lazy"] = true
+                }
+                if let interval = (group["interval"] as? NSNumber)?.intValue,
+                   interval > 0, interval < 300 {
+                    group["interval"] = 300
+                }
+                return group
+            }
+        }
+
+        if let providers = profile["proxy-providers"] as? [String: Any] {
+            profile["proxy-providers"] = providers.mapValues { item -> Any in
+                guard var provider = item as? [String: Any] else { return item }
+                if let interval = (provider["interval"] as? NSNumber)?.intValue,
+                   interval > 0, interval < 3600 {
+                    provider["interval"] = 3600
+                }
+                if var healthCheck = provider["health-check"] as? [String: Any] {
+                    if healthCheck["lazy"] == nil {
+                        healthCheck["lazy"] = true
+                    }
+                    if let interval = (healthCheck["interval"] as? NSNumber)?.intValue,
+                       interval > 0, interval < 300 {
+                        healthCheck["interval"] = 300
+                    }
+                    provider["health-check"] = healthCheck
+                }
+                return provider
+            }
+        }
+
+        if let providers = profile["rule-providers"] as? [String: Any] {
+            profile["rule-providers"] = providers.mapValues { item -> Any in
+                guard var provider = item as? [String: Any] else { return item }
+                if let interval = (provider["interval"] as? NSNumber)?.intValue,
+                   interval > 0, interval < 3600 {
+                    provider["interval"] = 3600
+                }
+                return provider
+            }
+        }
+    }
+
+    private static func merge(contents: String, into base: inout [String: Any], description: String) throws {
+"""),
+])
+
+# --- Logs page drives log polling
+patch("Swihomo/App/Views/LogsView.swift", [
+    ("""            .onAppear {
+                recomputeEntries()
+""",
+     """            .onAppear {
+                model.setLogMonitoringEnabled(true)
+                recomputeEntries()
+"""),
+    ("""            .onChange(of: model.logEntries) { _ in recomputeEntries() }
+""",
+     """            .onDisappear {
+                model.setLogMonitoringEnabled(false)
+            }
+            .onChange(of: model.logEntries) { _ in recomputeEntries() }
+"""),
+])
+
+# --- Proxies page poll cadence
+patch("Swihomo/App/Views/ProxiesView.swift", [
+    ("                    try? await Task.sleep(nanoseconds: 2_000_000_000)",
+     "                    try? await Task.sleep(nanoseconds: 5_000_000_000)"),
+])
+
+# --- Delay test timeout: fail faster on dead nodes
+patch("Swihomo/Services/MihomoControllerClient.swift", [
+    ('            URLQueryItem(name: "timeout", value: "5000")',
+     '            URLQueryItem(name: "timeout", value: "4000")'),
+])
+
+# --- Smaller log store: less memory, smaller IPC payloads
+patch("Swihomo/Shared/PersistentLogStore.swift", [
+    ("    private static let maximumEntries = 1_000",
+     "    private static let maximumEntries = 500"),
+])
+
+# --- Extension: memory-pressure reclaim always armed, warning threshold too
+patch("PacketTunnel/PacketTunnelProvider.swift", [
+    ("""        self.core = core
+        if automaticallyReclaimsMemory {
+            startMemoryPressureMonitoring()
+        }
+""",
+     """        self.core = core
+        // ClashCustom: always armed. The iOS extension memory limit is ~50MB;
+        // reclaiming the Go heap on pressure is purely protective, so it is no
+        // longer gated behind the (default-off for existing installs) switch.
+        _ = automaticallyReclaimsMemory
+        startMemoryPressureMonitoring()
+"""),
+    ("        let source = DispatchSource.makeMemoryPressureSource(eventMask: .critical, queue: memoryPressureQueue)",
+     "        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: memoryPressureQueue)"),
+    ('                message: "Critical memory pressure detected; mihomo heap memory:',
+     '                message: "Memory pressure detected; mihomo heap memory:'),
+])
+
+# --- Geo data: stale files refresh in background, never block tunnel start
+patch("PacketTunnel/MihomoCore.swift", [
+    ("    private static let maximumAge: TimeInterval = 7 * 24 * 60 * 60",
+     "    private static let maximumAge: TimeInterval = 30 * 24 * 60 * 60"),
+    ("""    private static func prewarm(_ resource: Resource, in directory: URL) async {
+        let fileURL = directory.appendingPathComponent(resource.fileName)
+        guard shouldRefresh(fileURL) else { return }
+
+        do {
+""",
+     """    private static func prewarm(_ resource: Resource, in directory: URL) async {
+        let fileURL = directory.appendingPathComponent(resource.fileName)
+        guard shouldRefresh(fileURL) else { return }
+        // ClashCustom: an existing (even stale) database is good enough to
+        // start with; refresh it in the background instead of blocking the
+        // tunnel start on a multi-MB download. Only a missing/invalid file
+        // is fetched synchronously.
+        if isUsable(fileURL) {
+            Task.detached(priority: .utility) {
+                await refresh(resource, in: directory)
+            }
+            return
+        }
+        await refresh(resource, in: directory)
+    }
+
+    private static func isUsable(_ fileURL: URL) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let size = attributes[.size] as? NSNumber else {
+            return false
+        }
+        return size.intValue >= minimumFileSize
+    }
+
+    private static func refresh(_ resource: Resource, in directory: URL) async {
+        let fileURL = directory.appendingPathComponent(resource.fileName)
+        do {
+"""),
+])
+
+print("All performance patches applied.")
+PYEOF
+
 echo "Customization applied:"
 grep -h "PRODUCT_BUNDLE_IDENTIFIER" Swihomo.xcodeproj/project.pbxproj | sort -u
 grep -h "providerBundleIdentifier" Swihomo/Services/TunnelController.swift
