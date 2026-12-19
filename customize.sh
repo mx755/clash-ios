@@ -1491,3 +1491,44 @@ PYEOF
 echo "Customization applied:"
 grep -h "PRODUCT_BUNDLE_IDENTIFIER" Swihomo.xcodeproj/project.pbxproj | sort -u
 grep -h "providerBundleIdentifier" Swihomo/Services/TunnelController.swift
+
+# --- Fix: iOS caps providerConfiguration at 512 KB; large subscriptions
+# (inline rules) exceed it and the tunnel refuses to start. Compress the
+# profile YAML with zlib for transport; the extension decompresses it.
+python3 - <<'PYEOF'
+import pathlib, sys
+def patch(path, old, new):
+    p = pathlib.Path(path); s = p.read_text()
+    if old not in s:
+        print(f"ERROR: anchor not found in {path}"); sys.exit(1)
+    p.write_text(s.replace(old, new, 1)); print(f"zip-patched {path}")
+
+patch("Swihomo/Services/TunnelController.swift",
+"""        tunnelProtocol.providerConfiguration = [
+            "profileID": profileID.uuidString,
+            "profileYAML": configuration.profileYAML,""",
+"""        let compressedYAML = try? (configuration.profileYAML as NSData).compressed(using: .zlib) as Data
+        let profileYAMLPayload = compressedYAML.flatMap { $0.count < configuration.profileYAML.count ? $0 : nil } ?? configuration.profileYAML
+        tunnelProtocol.providerConfiguration = [
+            "profileID": profileID.uuidString,
+            "profileYAML": profileYAMLPayload,
+            "profileYAMLCompressed": NSNumber(value: profileYAMLPayload.count != configuration.profileYAML.count),""")
+
+patch("PacketTunnel/PacketTunnelProvider.swift",
+"""        guard let profileYAML = configuration.providerConfiguration?["profileYAML"] as? Data else {
+            throw ClientError.missingProfile
+        }""",
+"""        guard let rawProfileYAML = configuration.providerConfiguration?["profileYAML"] as? Data else {
+            throw ClientError.missingProfile
+        }
+        let profileYAML: Data
+        if (configuration.providerConfiguration?["profileYAMLCompressed"] as? NSNumber)?.boolValue == true {
+            guard let decompressed = try? (rawProfileYAML as NSData).decompressed(using: .zlib) as Data else {
+                throw ClientError.missingProfile
+            }
+            profileYAML = decompressed
+        } else {
+            profileYAML = rawProfileYAML
+        }""")
+print("Compression transport patch applied.")
+PYEOF
